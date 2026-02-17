@@ -1450,6 +1450,7 @@ function printIterationSummary(params: {
   toolCounts: Map<string, number>;
   exitCode: number;
   completionDetected: boolean;
+  errorMessage?: string;
   agent: AgentType;
   model: string;
 }): void {
@@ -1466,6 +1467,9 @@ function printIterationSummary(params: {
     console.log("Tools:     none");
   }
   console.log(`Exit code: ${params.exitCode}`);
+  if (params.errorMessage) {
+    console.log(`Error:     ${params.errorMessage}`);
+  }
   console.log(`Completion promise: ${params.completionDetected ? "detected" : "not detected"}`);
 }
 
@@ -1689,6 +1693,62 @@ function extractErrors(output: string): string[] {
   }
 
   return errors.slice(0, 10); // Cap at 10 errors per iteration
+}
+
+function getIterationErrorMessage(params: {
+  agent: AgentConfig;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  extractedErrors: string[];
+}): string | undefined {
+  if (params.extractedErrors.length > 0) {
+    return params.extractedErrors[0];
+  }
+
+  if (params.exitCode === 0) {
+    return undefined;
+  }
+
+  const noisyLinePatterns = [
+    /^\|\s+Tools\s+/,
+    /^⏳\s+working\.\.\./,
+    /^\s*$/,
+  ];
+
+  const isUsefulLine = (line: string): boolean => {
+    if (!line) return false;
+    return !noisyLinePatterns.some(pattern => pattern.test(line));
+  };
+
+  const parseLines = (text: string): string[] => {
+    const lines: string[] = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const cleanLine = stripAnsi(rawLine).trim();
+      if (!cleanLine) continue;
+      if (params.agent.type === "claude-code") {
+        const displayLines = extractClaudeStreamDisplayLines(cleanLine).map(line => stripAnsi(line).trim());
+        for (const line of displayLines) {
+          if (line) lines.push(line);
+        }
+      } else {
+        lines.push(cleanLine);
+      }
+    }
+    return lines;
+  };
+
+  const stderrLines = parseLines(params.stderr).filter(isUsefulLine);
+  if (stderrLines.length > 0) {
+    return stderrLines[0].substring(0, 200);
+  }
+
+  const stdoutLines = parseLines(params.stdout).filter(isUsefulLine);
+  if (stdoutLines.length > 0) {
+    return stdoutLines[0].substring(0, 200);
+  }
+
+  return `Process exited with code ${params.exitCode}`;
 }
 
 async function runRalphLoop(): Promise<void> {
@@ -1940,6 +2000,14 @@ async function runRalphLoop(): Promise<void> {
       const completionDetected = checkCompletion(combinedOutput, completionPromise);
       const abortDetected = abortPromise ? checkCompletion(combinedOutput, abortPromise) : false;
       const taskCompletionDetected = tasksMode ? checkCompletion(combinedOutput, taskPromise) : false;
+      const errors = extractErrors(combinedOutput);
+      const errorMessage = getIterationErrorMessage({
+        agent: agentConfig,
+        stdout: result,
+        stderr,
+        exitCode,
+        extractedErrors: errors,
+      });
 
       const iterationDuration = Date.now() - iterationStart;
 
@@ -1949,6 +2017,7 @@ async function runRalphLoop(): Promise<void> {
         toolCounts,
         exitCode,
         completionDetected,
+        errorMessage,
         agent: currentAgent,
         model: currentModel,
       });
@@ -1956,7 +2025,6 @@ async function runRalphLoop(): Promise<void> {
       // Track iteration history - compare against pre-iteration snapshot
       const snapshotAfter = await captureFileSnapshot();
       const filesModified = getModifiedFilesSinceSnapshot(snapshotBefore, snapshotAfter);
-      const errors = extractErrors(combinedOutput);
 
       const iterationRecord: IterationHistory = {
         iteration: state.iteration,
